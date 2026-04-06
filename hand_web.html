@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>3D Air Drawing — Hand Tracking</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#000;overflow:hidden;font-family:'Inter',sans-serif;width:100vw;height:100vh}
+  #video    {position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);opacity:0.85;z-index:0}
+  #glCanvas {position:absolute;inset:0;width:100%;height:100%;z-index:1}
+
+  #gui{
+    position:absolute;top:18px;right:18px;z-index:10;
+    background:rgba(8,8,14,0.82);
+    border:1px solid rgba(120,90,220,0.35);
+    border-radius:14px;padding:14px 18px;
+    color:#e0d6ff;font-size:12px;min-width:180px;
+    backdrop-filter:blur(12px);
+    box-shadow:0 0 28px rgba(100,60,200,0.25);
+  }
+  #gui h2{font-size:13px;font-weight:700;margin-bottom:8px;
+    background:linear-gradient(90deg,#b87fff,#ff8fe0);
+    -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+  .stat{display:flex;justify-content:space-between;margin-bottom:3px;opacity:0.85}
+  .stat span{font-weight:600;color:#c8aaff}
+  #clearBtn{
+    width:100%;margin-top:10px;padding:7px 0;
+    background:rgba(220,90,120,0.18);border:1px solid rgba(220,90,120,0.4);
+    color:#ffb3c6;border-radius:6px;font-size:11px;cursor:pointer;letter-spacing:0.04em;
+  }
+  #clearBtn:hover{background:rgba(220,90,120,0.35);}
+
+  #status{
+    position:absolute;bottom:18px;left:50%;transform:translateX(-50%);
+    z-index:10;font-size:13px;color:rgba(180,160,255,0.85);
+    letter-spacing:0.05em;text-align:center;
+    text-shadow:0 0 12px rgba(120,80,220,0.5);
+  }
+</style>
+</head>
+<body>
+
+<video id="video" autoplay muted playsinline></video>
+<canvas id="glCanvas"></canvas>
+
+<div id="gui">
+  <h2>✏️ 3D Air Draw</h2>
+  <div class="stat">Strokes <span id="strokeCount">0</span></div>
+  <div class="stat">Mode <span id="modeVal">Ready</span></div>
+  <button id="lineBtn" style="width:100%;margin-top:6px;padding:7px 0;
+    background:rgba(80,160,255,0.18);border:1px solid rgba(80,160,255,0.4);
+    color:#a0d0ff;border-radius:6px;font-size:11px;cursor:pointer;letter-spacing:0.04em;">LINE MODE</button>
+  <button id="clearBtn">CLEAR ALL</button>
+</div>
+
+<div id="status">Initializing MediaPipe…</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+"use strict";
+
+const glCanvas = document.getElementById('glCanvas');
+const videoEl  = document.getElementById('video');
+
+const gl = glCanvas.getContext('webgl', {
+  antialias: true, premultipliedAlpha: false, alpha: true
+});
+
+function mkShader(type, src){
+  const s=gl.createShader(type);
+  gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+  return s;
+}
+function mkProg(vs,fs){
+  const p=gl.createProgram();
+  gl.attachShader(p,mkShader(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,mkShader(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  return p;
+}
+
+// ── Line shaders ──
+// 3D version for solidified strokes (with MVP matrix)
+const line3dVS=`
+attribute vec2 a_pos;
+uniform mat4 u_mvp;
+void main(){
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+}`;
+
+// Flat version for active stroke (stays on screen)
+const lineFlatVS=`
+attribute vec2 a_pos;
+void main(){
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const lineFS=`
+precision mediump float;
+uniform vec3 u_color;
+uniform float u_alpha;
+void main(){
+  gl_FragColor = vec4(u_color, u_alpha);
+}`;
+
+// Solidified stroke program (3D)
+const solidProg = mkProg(line3dVS, lineFS);
+const SP = {
+  pos:   gl.getAttribLocation(solidProg, 'a_pos'),
+  mvp:   gl.getUniformLocation(solidProg, 'u_mvp'),
+  color: gl.getUniformLocation(solidProg, 'u_color'),
+  alpha: gl.getUniformLocation(solidProg, 'u_alpha'),
+};
+
+// Active stroke program (flat, screen-space)
+const flatProg = mkProg(lineFlatVS, lineFS);
+const FP = {
+  pos:   gl.getAttribLocation(flatProg, 'a_pos'),
+  color: gl.getUniformLocation(flatProg, 'u_color'),
+  alpha: gl.getUniformLocation(flatProg, 'u_alpha'),
+};
+
+// Shared line buffer
+const lineBuf = gl.createBuffer();
+
+// ── Matrix math for 3D ──
+function mat4identity(){ return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+function mat4multiply(a, b){
+  const m=new Float32Array(16);
+  for(let c=0;c<4;c++) for(let r=0;r<4;r++){
+    let s=0; for(let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k]; m[c*4+r]=s;
+  }
+  return m;
+}
+function mat4perspective(fov, aspect, near, far){
+  const m=new Float32Array(16);
+  const f=1/Math.tan(fov*Math.PI/360);
+  m[0]=f/aspect; m[5]=f; m[10]=(far+near)/(near-far); m[11]=-1; m[14]=(2*far*near)/(near-far);
+  return m;
+}
+function mat4translate(m, x, y, z){
+  const t=mat4identity(); t[12]=x; t[13]=y; t[14]=z;
+  return mat4multiply(m, t);
+}
+function mat4rotateY(m, a){
+  const r=mat4identity(), c=Math.cos(a), s=Math.sin(a);
+  r[0]=c; r[2]=-s; r[8]=s; r[10]=c;
+  return mat4multiply(m, r);
+}
+function mat4rotateX(m, a){
+  const r=mat4identity(), c=Math.cos(a), s=Math.sin(a);
+  r[5]=c; r[6]=s; r[9]=-s; r[10]=c;
+  return mat4multiply(m, r);
+}
+
+// ── Glow quad shader for bloom effect on solidified strokes ──
+const quadVS=`
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main(){
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const glowFS=`
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_dir;
+uniform float u_res;
+void main(){
+  vec2 off = u_dir / u_res;
+  vec4 sum = vec4(0.0);
+  sum += texture2D(u_tex, v_uv - off*4.0) * 0.06;
+  sum += texture2D(u_tex, v_uv - off*3.0) * 0.09;
+  sum += texture2D(u_tex, v_uv - off*2.0) * 0.12;
+  sum += texture2D(u_tex, v_uv - off*1.0) * 0.15;
+  sum += texture2D(u_tex, v_uv) * 0.16;
+  sum += texture2D(u_tex, v_uv + off*1.0) * 0.15;
+  sum += texture2D(u_tex, v_uv + off*2.0) * 0.12;
+  sum += texture2D(u_tex, v_uv + off*3.0) * 0.09;
+  sum += texture2D(u_tex, v_uv + off*4.0) * 0.06;
+  gl_FragColor = sum;
+}`;
+
+const compFS=`
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_base;
+uniform sampler2D u_glow;
+void main(){
+  vec4 base = texture2D(u_base, v_uv);
+  vec4 glow = texture2D(u_glow, v_uv);
+  gl_FragColor = vec4(base.rgb + glow.rgb * 1.5, max(base.a, glow.a));
+}`;
+
+const glowProg = mkProg(quadVS, glowFS);
+const GP = {
+  pos: gl.getAttribLocation(glowProg, 'a_pos'),
+  tex: gl.getUniformLocation(glowProg, 'u_tex'),
+  dir: gl.getUniformLocation(glowProg, 'u_dir'),
+  res: gl.getUniformLocation(glowProg, 'u_res'),
+};
+
+const compProg = mkProg(quadVS, compFS);
+const CP = {
+  pos:  gl.getAttribLocation(compProg, 'a_pos'),
+  base: gl.getUniformLocation(compProg, 'u_base'),
+  glow: gl.getUniformLocation(compProg, 'u_glow'),
+};
+
+const quadVerts = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+
+function drawQuad(posAttr) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(posAttr);
+  gl.vertexAttribPointer(posAttr, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+// ── FBOs for glow ──
+let fboBase, fboPing, fboPong;
+let fbW, fbH;
+
+function createFBO(w, h){
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return {fb, tex};
+}
+
+function resize(){
+  fbW = window.innerWidth;
+  fbH = window.innerHeight;
+  glCanvas.width = fbW;
+  glCanvas.height = fbH;
+  if(fboBase){
+    gl.deleteFramebuffer(fboBase.fb); gl.deleteTexture(fboBase.tex);
+    gl.deleteFramebuffer(fboPing.fb); gl.deleteTexture(fboPing.tex);
+    gl.deleteFramebuffer(fboPong.fb); gl.deleteTexture(fboPong.tex);
+  }
+  fboBase = createFBO(fbW, fbH);
+  fboPing = createFBO(Math.floor(fbW/2), Math.floor(fbH/2));
+  fboPong = createFBO(Math.floor(fbW/2), Math.floor(fbH/2));
+}
+resize();
+window.addEventListener('resize', resize);
+
+function normalize(lm) {
+  const winW = window.innerWidth, winH = window.innerHeight;
+  const winAspect = winW / winH;
+  const vidW = videoEl.videoWidth || 1280, vidH = videoEl.videoHeight || 720;
+  const vidAspect = vidW / vidH;
+  let scaleX = 1.0, scaleY = 1.0;
+  if (winAspect > vidAspect) scaleY = winAspect / vidAspect;
+  else scaleX = vidAspect / winAspect;
+  return {
+    tx: 0.5 - ((lm.x - 0.5) * scaleX),
+    ty: 0.5 + ((lm.y - 0.5) * scaleY)
+  };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  FREE AIR DRAWING — Stroke-based
+// ═══════════════════════════════════════════════════════════
+
+// Stroke colors that cycle
+const STROKE_COLORS = [
+  [0.4, 0.7, 1.0],   // sky blue
+  [1.0, 0.5, 0.8],   // pink
+  [0.4, 1.0, 0.6],   // mint
+  [1.0, 0.8, 0.3],   // gold
+  [0.7, 0.5, 1.0],   // purple
+  [1.0, 0.4, 0.4],   // red
+  [0.3, 1.0, 1.0],   // cyan
+];
+let colorIndex = 0;
+
+// Each solidified stroke: { points: Float32Array, color: [r,g,b], count: int }
+const solidStrokes = [];
+
+// Active stroke being drawn
+let activePoints = [];  // [x, y, x, y, ...] in NDC
+let isDrawing = false;
+let drawMode = false;   // LEFT fist toggle (freehand)
+let spinMode = false;   // RIGHT fist toggle
+let lineMode = false;   // button toggle (straight lines)
+const MIN_STROKE_POINTS = 2;
+const LINE_HALF_WIDTH = 0.008;
+const FIST_THRESH = 0.18;
+const FIST_CONFIRM = 4;
+const PINCH_ENTER = 0.035;       // very close fingers to trigger
+const PINCH_EXIT  = 0.05;        // slightly wider to release
+
+// Per-hand fist tracking (0 = left, 1 = right)
+let fistFrames = [0, 0];
+let fistCooldown = [0, 0];
+
+// Right-hand pinch state for line mode
+let rightPinching = false;
+let lineStart = null;     // {x, y} NDC start point of the line
+let lineEnd = null;       // {x, y} NDC current end point
+
+// Scene rotation for 3D spin
+let sceneRotY = 0;
+let sceneRotX = 0;
+let lastRotPos = null;
+
+function detectFist(lms) {
+  const wrist = normalize(lms[0]);
+  const tips = [8, 12, 16, 20];
+  let totalDist = 0;
+  for (const i of tips) {
+    const t = normalize(lms[i]);
+    totalDist += Math.hypot(t.tx - wrist.tx, t.ty - wrist.ty);
+  }
+  return (totalDist / 4) < FIST_THRESH;
+}
+
+function getIndexNDC(lms) {
+  const index = normalize(lms[8]);
+  return { x: index.tx * 2 - 1, y: -(index.ty * 2 - 1) };
+}
+
+function detectPinch(lms) {
+  const thumb = normalize(lms[4]);
+  const index = normalize(lms[8]);
+  const dist = Math.hypot(thumb.tx - index.tx, thumb.ty - index.ty);
+  if (rightPinching) {
+    rightPinching = dist < PINCH_EXIT;
+  } else {
+    rightPinching = dist < PINCH_ENTER;
+  }
+  return rightPinching;
+}
+
+function getPinchNDC(lms) {
+  const thumb = normalize(lms[4]);
+  const index = normalize(lms[8]);
+  const tx = (thumb.tx + index.tx) / 2;
+  const ty = (thumb.ty + index.ty) / 2;
+  return { x: tx * 2 - 1, y: -(ty * 2 - 1) };
+}
+
+function processHands(handsLms, handedness) {
+  let leftLms = null, rightLms = null;
+  for (let i = 0; i < handsLms.length; i++) {
+    const label = handedness[i]?.label || '';
+    if (label === 'Left') rightLms = handsLms[i];
+    else if (label === 'Right') leftLms = handsLms[i];
+  }
+
+  if (fistCooldown[0] > 0) fistCooldown[0]--;
+  if (fistCooldown[1] > 0) fistCooldown[1]--;
+
+  // ── LINE MODE: right hand pinch draws straight lines ──
+  if (lineMode && !spinMode && rightLms) {
+    const pinching = detectPinch(rightLms);
+    const pt = getPinchNDC(rightLms);
+
+    if (pinching) {
+      if (!lineStart) {
+        lineStart = { x: pt.x, y: pt.y };
+      }
+      lineEnd = { x: pt.x, y: pt.y };
+      activePoints = [lineStart.x, lineStart.y, lineEnd.x, lineEnd.y];
+      isDrawing = true;
+    } else {
+      // Released pinch — solidify line
+      if (lineStart && lineEnd) {
+        const pts = new Float32Array([lineStart.x, lineStart.y, lineEnd.x, lineEnd.y]);
+        solidStrokes.push({
+          points: pts,
+          color: STROKE_COLORS[colorIndex % STROKE_COLORS.length],
+          count: 2
+        });
+        colorIndex++;
+      }
+      lineStart = null;
+      lineEnd = null;
+      activePoints = [];
+      isDrawing = false;
+    }
+  } else if (lineMode && !spinMode && !rightLms) {
+    // Hand left frame while in line mode (not spinning)
+    if (lineStart && lineEnd) {
+      const pts = new Float32Array([lineStart.x, lineStart.y, lineEnd.x, lineEnd.y]);
+      solidStrokes.push({
+        points: pts,
+        color: STROKE_COLORS[colorIndex % STROKE_COLORS.length],
+        count: 2
+      });
+      colorIndex++;
+    }
+    lineStart = null;
+    lineEnd = null;
+    activePoints = [];
+    isDrawing = false;
+  }
+
+  // ── LEFT HAND: fist toggle → draw mode ──
+  if (leftLms && !spinMode) {
+    const isFist = detectFist(leftLms);
+    if (isFist) { fistFrames[0]++; }
+    else {
+      if (fistFrames[0] >= FIST_CONFIRM && fistCooldown[0] === 0) {
+        drawMode = !drawMode;
+        fistCooldown[0] = 15;
+        if (!drawMode) {
+          if (activePoints.length >= MIN_STROKE_POINTS * 2) {
+            solidStrokes.push({
+              points: new Float32Array(activePoints),
+              color: STROKE_COLORS[colorIndex % STROKE_COLORS.length],
+              count: activePoints.length / 2
+            });
+            colorIndex++;
+          }
+          activePoints = [];
+          isDrawing = false;
+        }
+      }
+      fistFrames[0] = 0;
+    }
+  } else if (!leftLms) {
+    fistFrames[0] = 0;
+  }
+
+  // ── RIGHT HAND: fist toggle spin (when not actively freehand drawing) ──
+  if (rightLms && !drawMode) {
+    const isFist = detectFist(rightLms);
+    if (isFist) { fistFrames[1]++; }
+    else {
+      if (fistFrames[1] >= FIST_CONFIRM && fistCooldown[1] === 0) {
+        spinMode = !spinMode;
+        fistCooldown[1] = 15;
+        lastRotPos = null;
+      }
+      fistFrames[1] = 0;
+    }
+  } else if (!rightLms) {
+    fistFrames[1] = 0;
+  }
+
+  // ── RIGHT HAND: draw with index finger (freehand draw mode, skip if spinning) ──
+  if (drawMode && !spinMode && rightLms) {
+    const pt = getIndexNDC(rightLms);
+    activePoints.push(pt.x, pt.y);
+    isDrawing = true;
+  } else if (!drawMode && !spinMode) {
+    isDrawing = false;
+  }
+
+  // ── RIGHT HAND: open palm rotates scene (spin mode) ──
+  if (spinMode && rightLms && !detectFist(rightLms)) {
+    const palm = normalize(rightLms[9]);
+    if (lastRotPos) {
+      sceneRotY -= (palm.tx - lastRotPos.tx) * 5.0;
+      sceneRotX += (palm.ty - lastRotPos.ty) * 5.0;
+    }
+    lastRotPos = { tx: palm.tx, ty: palm.ty };
+  } else if (!spinMode) {
+    lastRotPos = null;
+  }
+}
+
+// ── LINE MODE button ──
+const lineBtn = document.getElementById('lineBtn');
+lineBtn.addEventListener('click', () => {
+  lineMode = !lineMode;
+  if (lineMode) {
+    // Disable other modes
+    drawMode = false;
+    spinMode = false;
+    activePoints = [];
+    isDrawing = false;
+    lineStart = null;
+    lineEnd = null;
+    lineBtn.style.background = 'rgba(80,160,255,0.5)';
+    lineBtn.style.color = '#fff';
+    lineBtn.textContent = 'LINE MODE ✔';
+  } else {
+    lineBtn.style.background = 'rgba(80,160,255,0.18)';
+    lineBtn.style.color = '#a0d0ff';
+    lineBtn.textContent = 'LINE MODE';
+    lineStart = null;
+    lineEnd = null;
+    activePoints = [];
+    isDrawing = false;
+  }
+});
+
+// ── CLEAR ALL ──
+document.getElementById('clearBtn').addEventListener('click', () => {
+  solidStrokes.length = 0;
+  activePoints = [];
+  colorIndex = 0;
+  sceneRotY = 0;
+  sceneRotX = 0;
+  spinMode = false;
+  drawMode = false;
+  lineStart = null;
+  lineEnd = null;
+});
+
+// ── Build thick line as triangle strip from point array ──
+function buildThickLine(points, count, halfW) {
+  if (count < 2) return null;
+  const verts = [];
+  for (let i = 0; i < count; i++) {
+    const cx = points[i * 2], cy = points[i * 2 + 1];
+    let dx, dy;
+    if (i === 0) {
+      dx = points[2] - points[0];
+      dy = points[3] - points[1];
+    } else if (i === count - 1) {
+      dx = points[i * 2] - points[(i - 1) * 2];
+      dy = points[i * 2 + 1] - points[(i - 1) * 2 + 1];
+    } else {
+      dx = points[(i + 1) * 2] - points[(i - 1) * 2];
+      dy = points[(i + 1) * 2 + 1] - points[(i - 1) * 2 + 1];
+    }
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len * halfW;
+    const ny =  dx / len * halfW;
+    verts.push(cx + nx, cy + ny, cx - nx, cy - ny);
+  }
+  return new Float32Array(verts);
+}
+
+function drawStroke3D(points, count, color, alpha, mvpMat) {
+  if (count < 2) return;
+  const thick = buildThickLine(points, count, LINE_HALF_WIDTH);
+  if (!thick) return;
+
+  gl.useProgram(solidProg);
+  gl.uniformMatrix4fv(SP.mvp, false, mvpMat);
+  gl.uniform3f(SP.color, color[0], color[1], color[2]);
+  gl.uniform1f(SP.alpha, alpha);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, thick, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(SP.pos);
+  gl.vertexAttribPointer(SP.pos, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, count * 2);
+}
+
+function drawStrokeFlat(points, count, color, alpha) {
+  if (count < 2) return;
+  const thick = buildThickLine(points, count, LINE_HALF_WIDTH);
+  if (!thick) return;
+
+  gl.useProgram(flatProg);
+  gl.uniform3f(FP.color, color[0], color[1], color[2]);
+  gl.uniform1f(FP.alpha, alpha);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, thick, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(FP.pos);
+  gl.vertexAttribPointer(FP.pos, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, count * 2);
+}
+
+// ── Render loop ──
+const startTime = performance.now();
+
+function renderLoop() {
+  const t = (performance.now() - startTime) * 0.001;
+
+  // Build MVP for solidified strokes: rotation only, no perspective shrink
+  let mvp = mat4identity();
+  mvp = mat4rotateY(mvp, sceneRotY);
+  mvp = mat4rotateX(mvp, sceneRotX);
+
+  // === Pass 1: Draw all strokes to base FBO ===
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboBase.fb);
+  gl.viewport(0, 0, fbW, fbH);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+  // Draw solidified strokes in 3D
+  for (const stroke of solidStrokes) {
+    drawStroke3D(stroke.points, stroke.count, stroke.color, 1.0, mvp);
+  }
+
+  // Draw active stroke flat on screen (no 3D transform)
+  if (activePoints.length >= 4) {
+    const activeArr = new Float32Array(activePoints);
+    const col = STROKE_COLORS[colorIndex % STROKE_COLORS.length];
+    drawStrokeFlat(activeArr, activePoints.length / 2, col, 1.0);
+  }
+
+  // === Pass 2: Blur for glow ===
+  gl.disable(gl.BLEND);
+  const bW = Math.floor(fbW / 2), bH = Math.floor(fbH / 2);
+
+  gl.useProgram(glowProg);
+  gl.viewport(0, 0, bW, bH);
+
+  // Horizontal blur
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboPing.fb);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, fboBase.tex);
+  gl.uniform1i(GP.tex, 0);
+  gl.uniform2f(GP.dir, 1.0, 0.0);
+  gl.uniform1f(GP.res, bW);
+  drawQuad(GP.pos);
+
+  // Vertical blur
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboPong.fb);
+  gl.bindTexture(gl.TEXTURE_2D, fboPing.tex);
+  gl.uniform2f(GP.dir, 0.0, 1.0);
+  gl.uniform1f(GP.res, bH);
+  drawQuad(GP.pos);
+
+  // === Pass 3: Composite base + glow to screen ===
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, fbW, fbH);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+  gl.useProgram(compProg);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, fboBase.tex);
+  gl.uniform1i(CP.base, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, fboPong.tex);
+  gl.uniform1i(CP.glow, 1);
+  drawQuad(CP.pos);
+
+  requestAnimationFrame(renderLoop);
+}
+requestAnimationFrame(renderLoop);
+
+// ── MediaPipe callback ──
+function onResults(results) {
+  const handsLms = results.multiHandLandmarks || [];
+  const handedness = results.multiHandedness || [];
+  processHands(handsLms, handedness);
+
+  document.getElementById('strokeCount').textContent = solidStrokes.length;
+
+  let mode = 'Ready';
+  let msg = 'Close LEFT fist to enter drawing mode.';
+
+  if (lineMode) {
+    if (spinMode) {
+      mode = 'Spin 3D';
+      msg = '🔄 Spinning! Move RIGHT open palm to rotate. RIGHT fist to stop.';
+    } else if (isDrawing) {
+      mode = 'Line Draw';
+      msg = '📏 Drawing line — release pinch to solidify!';
+    } else {
+      mode = 'Line Mode';
+      msg = '📏 Pinch RIGHT to draw lines · RIGHT fist to spin 3D.';
+    }
+  } else if (drawMode && isDrawing) {
+    mode = 'Drawing';
+    msg = '✏️ Drawing with RIGHT index finger! LEFT fist to solidify.';
+  } else if (drawMode) {
+    mode = 'Draw Mode';
+    msg = '✊ Draw mode — use RIGHT hand to draw. LEFT fist to solidify.';
+  } else if (spinMode) {
+    mode = 'Spin Mode';
+    msg = '🔄 Spin mode — move RIGHT open palm to rotate 3D. RIGHT fist to exit.';
+  } else if (solidStrokes.length > 0) {
+    msg = `✅ ${solidStrokes.length} stroke(s). LEFT fist = draw · RIGHT fist = spin · LINE MODE button`;
+  }
+
+  document.getElementById('modeVal').textContent = mode;
+  document.getElementById('status').textContent = msg;
+}
+
+// ── MediaPipe setup ──
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.5,
+  minTrackingConfidence: 0.5,
+});
+hands.onResults(onResults);
+
+const camera = new Camera(document.getElementById('video'), {
+  onFrame: async () => { await hands.send({ image: document.getElementById('video') }); },
+  width: 1280, height: 720
+});
+camera.start().then(() => {
+  document.getElementById('status').textContent = 'Camera active — Pinch to draw in the air!';
+}).catch(e => {
+  document.getElementById('status').textContent = '⚠ Camera error: ' + e.message;
+  console.error(e);
+});
+</script>
+</body>
+</html>
